@@ -1,0 +1,20 @@
+[package]
+name = "castcut"
+version = "0.1.0"
+edition = "2024"
+description = "A Ratatui TUI for post-editing asciinema .cast files"
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+ratatui = "0.30"
+crossterm = "0.29"
+avt = "0.18"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+regex = "1"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
