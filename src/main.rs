@@ -2,6 +2,7 @@ mod app;
 mod cast;
 mod command;
 mod edit;
+mod line_editor;
 mod metadata;
 mod playback;
 mod search;
@@ -83,10 +84,21 @@ fn handle_normal_key(app: &mut App, code: KeyCode, mods: KeyModifiers) {
     let step = app.seek_step;
     let big = step * 5.0;
     match code {
-        KeyCode::Char('q') => app.should_quit = true,
+        KeyCode::Char('q') => {
+            if app.dirty {
+                app.warn("unsaved changes (`:write` to save, `Q` or `:quit!` to force)");
+            } else {
+                app.should_quit = true;
+            }
+        }
+        KeyCode::Char('Q') => {
+            // Force-quit: discard unsaved changes without prompt.
+            app.should_quit = true;
+        }
         KeyCode::Char(' ') => {
             app.playback.toggle();
-            app.status = if app.playback.playing { "play" } else { "pause" }.into();
+            let msg = if app.playback.playing { "play" } else { "pause" };
+            app.info(msg);
         }
         KeyCode::Left | KeyCode::Char('h') => app.nudge(-step),
         KeyCode::Right | KeyCode::Char('l') => app.nudge(step),
@@ -113,21 +125,24 @@ fn handle_normal_key(app: &mut App, code: KeyCode, mods: KeyModifiers) {
             let removed = edit::cut(&mut app.cast, a, b);
             app.clear_marks();
             app.reindex();
-            app.status = format!("cut {:.2}-{:.2}s ({} events removed)", a, b, removed);
+            let msg = format!("cut {:.2}-{:.2}s ({} events removed)", a, b, removed);
+            app.info(msg);
         }
         KeyCode::Char('m') => app.open_marker_input(),
         KeyCode::Char('M') => app.open_metadata(),
         KeyCode::Char(',') => {
             app.playback.speed = (app.playback.speed * 0.5).max(0.125);
-            app.status = format!("speed ×{:.3}", app.playback.speed);
+            let msg = format!("speed ×{:.3}", app.playback.speed);
+            app.info(msg);
         }
         KeyCode::Char('.') => {
             app.playback.speed = (app.playback.speed * 2.0).min(16.0);
-            app.status = format!("speed ×{:.3}", app.playback.speed);
+            let msg = format!("speed ×{:.3}", app.playback.speed);
+            app.info(msg);
         }
         KeyCode::Char('=') | KeyCode::Char('1') => {
             app.playback.speed = 1.0;
-            app.status = "speed ×1".into();
+            app.info("speed ×1");
         }
         KeyCode::Char(':') => {
             app.mode = Mode::Command;
@@ -145,7 +160,7 @@ fn handle_normal_key(app: &mut App, code: KeyCode, mods: KeyModifiers) {
         KeyCode::Esc => {
             if app.search.is_some() {
                 app.search = None;
-                app.status = "highlight cleared".into();
+                app.info("highlight cleared");
             }
         }
         KeyCode::Char('n') => step_search(app, 1),
@@ -153,11 +168,30 @@ fn handle_normal_key(app: &mut App, code: KeyCode, mods: KeyModifiers) {
         KeyCode::Char('T') => {
             // Move the thumbnail timestamp to the playhead.
             let t = app.playback.current_time;
+            app.push_undo();
             app.cast.header.thumbnail = Some(t);
             app.dirty = true;
-            app.status = format!("thumbnail @ {:.2}s", t);
+            let msg = format!("thumbnail @ {:.2}s", t);
+            app.info(msg);
+        }
+        KeyCode::Char('>') => {
+            let r = command::seek_to_chapter(app, true);
+            apply_chapter_result(app, r);
+        }
+        KeyCode::Char('<') => {
+            let r = command::seek_to_chapter(app, false);
+            apply_chapter_result(app, r);
         }
         _ => {}
+    }
+}
+
+fn apply_chapter_result(app: &mut App, r: command::CommandResult) {
+    match r {
+        command::CommandResult::Ok(s) => app.info(s),
+        command::CommandResult::Warn(s) => app.warn(s),
+        command::CommandResult::Err(s) => app.error(s),
+        command::CommandResult::Quit => {}
     }
 }
 
@@ -174,7 +208,7 @@ pub fn step_search(app: &mut App, delta: i32) {
             Some((m.time, s.query.clone(), s.current + 1, s.matches.len(), delta))
         }
     } else {
-        app.status = "no previous search (press '/' to search)".into();
+        app.warn("no previous search (press '/' to search)");
         return;
     };
     match info {
@@ -183,16 +217,17 @@ pub fn step_search(app: &mut App, delta: i32) {
                 app.seek(t);
             }
             let arrow = if d >= 0 { '→' } else { '←' };
-            app.status = format!("{} {:?} ({}/{})", arrow, q, cur, total);
+            let msg = format!("{} {:?} ({}/{})", arrow, q, cur, total);
+            app.info(msg);
         }
         None => {
             let label = if delta >= 0 { "no further match" } else { "no earlier match" };
-            app.status = label.into();
+            app.warn(label);
         }
     }
 }
 
-fn handle_command_key(app: &mut App, code: KeyCode, _mods: KeyModifiers) {
+fn handle_command_key(app: &mut App, code: KeyCode, mods: KeyModifiers) {
     match code {
         KeyCode::Esc => {
             app.mode = Mode::Normal;
@@ -210,11 +245,11 @@ fn handle_command_key(app: &mut App, code: KeyCode, _mods: KeyModifiers) {
                     app.palette_prefix = None;
                     if spec.needs_args {
                         // Write the name + space and stay in command mode waiting for args.
-                        app.command_buf = format!("{} ", spec.name);
+                        app.command_buf.set(format!("{} ", spec.name));
                         app.palette_highlight = None;
                     } else {
                         // No args needed — execute immediately.
-                        app.command_buf = spec.name.to_string();
+                        app.command_buf.set(spec.name);
                         app.palette_highlight = None;
                         execute_command_buf(app);
                     }
@@ -239,20 +274,52 @@ fn handle_command_key(app: &mut App, code: KeyCode, _mods: KeyModifiers) {
                 history_step(app, -1);
             }
         }
-        KeyCode::Backspace => {
-            app.command_buf.pop();
-            app.palette_highlight = None;
-            app.palette_prefix = None;
-            app.history_pos = None;
+        KeyCode::Left => app.command_buf.left(),
+        KeyCode::Right => app.command_buf.right(),
+        KeyCode::Home => app.command_buf.home(),
+        KeyCode::End => app.command_buf.end(),
+        KeyCode::Delete => {
+            app.command_buf.delete();
+            on_command_edit(app);
         }
-        KeyCode::Char(c) => {
-            app.command_buf.push(c);
-            app.palette_highlight = None;
-            app.palette_prefix = None;
-            app.history_pos = None;
+        KeyCode::Backspace => {
+            if mods.contains(KeyModifiers::ALT) {
+                app.command_buf.kill_word_back();
+            } else {
+                app.command_buf.backspace();
+            }
+            on_command_edit(app);
+        }
+        KeyCode::Char('w') if mods.contains(KeyModifiers::CONTROL) => {
+            app.command_buf.kill_word_back();
+            on_command_edit(app);
+        }
+        KeyCode::Char('u') if mods.contains(KeyModifiers::CONTROL) => {
+            app.command_buf.kill_to_home();
+            on_command_edit(app);
+        }
+        KeyCode::Char('k') if mods.contains(KeyModifiers::CONTROL) => {
+            app.command_buf.kill_to_end();
+            on_command_edit(app);
+        }
+        KeyCode::Char('a') if mods.contains(KeyModifiers::CONTROL) => app.command_buf.home(),
+        KeyCode::Char('e') if mods.contains(KeyModifiers::CONTROL) => app.command_buf.end(),
+        KeyCode::Char('b') if mods.contains(KeyModifiers::CONTROL) => app.command_buf.left(),
+        KeyCode::Char('f') if mods.contains(KeyModifiers::CONTROL) => app.command_buf.right(),
+        KeyCode::Char(c) if !mods.contains(KeyModifiers::CONTROL) => {
+            app.command_buf.insert(c);
+            on_command_edit(app);
         }
         _ => {}
     }
+}
+
+/// Buffer just changed (typed/deleted) — invalidate the palette filter and
+/// history-cursor so the popup re-filters and ↑↓ reset to the live buffer.
+fn on_command_edit(app: &mut App) {
+    app.palette_highlight = None;
+    app.palette_prefix = None;
+    app.history_pos = None;
 }
 
 /// The prefix the palette popup is showing suggestions for. While the user is
@@ -261,6 +328,7 @@ fn handle_command_key(app: &mut App, code: KeyCode, _mods: KeyModifiers) {
 pub fn palette_filter_prefix(app: &App) -> String {
     app.palette_prefix.clone().unwrap_or_else(|| {
         app.command_buf
+            .as_str()
             .split_whitespace()
             .next()
             .unwrap_or("")
@@ -276,12 +344,12 @@ pub fn palette_filter_prefix(app: &App) -> String {
 fn cycle_palette(app: &mut App, delta: i32, force_start: bool) {
     // Only cycle when the command word is still being chosen (no space yet)
     // — once args are being typed, tab/arrows shouldn't reach into the palette.
-    if app.command_buf.contains(' ') {
+    if app.command_buf.as_str().contains(' ') {
         return;
     }
     // Freeze the filter to whatever was typed at the start of cycling.
     if app.palette_prefix.is_none() && app.palette_highlight.is_none() {
-        app.palette_prefix = Some(app.command_buf.clone());
+        app.palette_prefix = Some(app.command_buf.as_str().to_string());
     }
     let prefix = palette_filter_prefix(app);
     let suggestions = command::suggestions(&prefix);
@@ -299,7 +367,7 @@ fn cycle_palette(app: &mut App, delta: i32, force_start: bool) {
         Some(i) => (i as i32 + delta).rem_euclid(n),
     };
     app.palette_highlight = Some(next as usize);
-    app.command_buf = suggestions[next as usize].name.to_string();
+    app.command_buf.set(suggestions[next as usize].name);
     // Keep the highlight in view as the list scrolls.
     let visible = palette_visible_count();
     let next_usize = next as usize;
@@ -327,10 +395,10 @@ fn history_step(app: &mut App, delta: i32) {
         None => {
             if delta < 0 {
                 // Entering history: save current buffer first.
-                app.saved_buf = app.command_buf.clone();
+                app.saved_buf = app.command_buf.as_str().to_string();
                 let idx = h.len() - 1;
                 app.history_pos = Some(idx);
-                app.command_buf = h[idx].clone();
+                app.command_buf.set(h[idx].as_str());
             }
             // delta > 0 at the live buffer is a no-op.
         }
@@ -338,21 +406,21 @@ fn history_step(app: &mut App, delta: i32) {
             let new_i = (i as i32) + delta;
             if new_i < 0 {
                 app.history_pos = Some(0);
-                app.command_buf = h[0].clone();
+                app.command_buf.set(h[0].as_str());
             } else if (new_i as usize) >= h.len() {
                 // Past the most recent → return to the live buffer.
                 app.history_pos = None;
-                app.command_buf = std::mem::take(&mut app.saved_buf);
+                app.command_buf.set(std::mem::take(&mut app.saved_buf));
             } else {
                 app.history_pos = Some(new_i as usize);
-                app.command_buf = h[new_i as usize].clone();
+                app.command_buf.set(h[new_i as usize].as_str());
             }
         }
     }
 }
 
 fn execute_command_buf(app: &mut App) {
-    let line = std::mem::take(&mut app.command_buf);
+    let line = app.command_buf.take();
     app.palette_highlight = None;
     app.history_pos = None;
     app.saved_buf.clear();
@@ -364,33 +432,56 @@ fn execute_command_buf(app: &mut App) {
     match command::execute(app, &line) {
         command::CommandResult::Ok(msg) => {
             if !msg.is_empty() {
-                app.status = msg;
+                app.info(msg);
             }
         }
-        command::CommandResult::Err(msg) => app.status = format!("error: {}", msg),
+        command::CommandResult::Warn(msg) => app.warn(msg),
+        command::CommandResult::Err(msg) => app.error(format!("error: {}", msg)),
         command::CommandResult::Quit => app.should_quit = true,
     }
 }
 
-fn handle_search_key(app: &mut App, code: KeyCode, _mods: KeyModifiers) {
+fn handle_search_key(app: &mut App, code: KeyCode, mods: KeyModifiers) {
     match code {
         KeyCode::Esc => {
             app.mode = Mode::Normal;
             app.search_buf.clear();
         }
         KeyCode::Enter => {
-            let q = std::mem::take(&mut app.search_buf);
+            let q = app.search_buf.take();
             app.mode = Mode::Normal;
             if q.is_empty() {
-                app.status = "search cancelled".into();
+                app.info("search cancelled");
                 return;
             }
             begin_search(app, q, search::SearchMode::Regex);
         }
+        KeyCode::Left => app.search_buf.left(),
+        KeyCode::Right => app.search_buf.right(),
+        KeyCode::Home => app.search_buf.home(),
+        KeyCode::End => app.search_buf.end(),
+        KeyCode::Delete => app.search_buf.delete(),
         KeyCode::Backspace => {
-            app.search_buf.pop();
+            if mods.contains(KeyModifiers::ALT) {
+                app.search_buf.kill_word_back();
+            } else {
+                app.search_buf.backspace();
+            }
         }
-        KeyCode::Char(c) => app.search_buf.push(c),
+        KeyCode::Char('w') if mods.contains(KeyModifiers::CONTROL) => {
+            app.search_buf.kill_word_back();
+        }
+        KeyCode::Char('u') if mods.contains(KeyModifiers::CONTROL) => {
+            app.search_buf.kill_to_home();
+        }
+        KeyCode::Char('k') if mods.contains(KeyModifiers::CONTROL) => {
+            app.search_buf.kill_to_end();
+        }
+        KeyCode::Char('a') if mods.contains(KeyModifiers::CONTROL) => app.search_buf.home(),
+        KeyCode::Char('e') if mods.contains(KeyModifiers::CONTROL) => app.search_buf.end(),
+        KeyCode::Char('b') if mods.contains(KeyModifiers::CONTROL) => app.search_buf.left(),
+        KeyCode::Char('f') if mods.contains(KeyModifiers::CONTROL) => app.search_buf.right(),
+        KeyCode::Char(c) if !mods.contains(KeyModifiers::CONTROL) => app.search_buf.insert(c),
         _ => {}
     }
 }
@@ -407,7 +498,7 @@ pub fn begin_search(app: &mut App, query: String, mode: search::SearchMode) {
             search::SearchMode::Literal => "no match",
             search::SearchMode::Regex => "no regex match",
         };
-        app.status = format!("{} for {:?}", label, query);
+        app.warn(format!("{} for {:?}", label, query));
         return;
     }
     let first = matches[0];
@@ -420,11 +511,76 @@ pub fn begin_search(app: &mut App, query: String, mode: search::SearchMode) {
         current: 0,
     });
     app.seek(first.time);
-    app.status = format!("→ /{}/ (1/{})  (n/N for next/prev)", query, total);
+    app.info(format!("→ /{}/ (1/{})  (n/N for next/prev)", query, total));
     let _ = mode; // mode kept on SearchState for the regex; no separate label needed
 }
 
 fn handle_metadata_key(app: &mut App, code: KeyCode, mods: KeyModifiers) {
+    // When the focused row is in edit mode, send navigation/editing keys to the
+    // row's LineEditor so the user can move the cursor mid-buffer. Tab/↑↓ still
+    // switch rows (matches the prior nav-mode behavior).
+    if let Some(editor) = app.metadata.as_mut() {
+        if editor.editing {
+            let handled = match code {
+                KeyCode::Left => {
+                    if let Some(ed) = editor.focused_editor_mut() { ed.left(); }
+                    true
+                }
+                KeyCode::Right => {
+                    if let Some(ed) = editor.focused_editor_mut() { ed.right(); }
+                    true
+                }
+                KeyCode::Home => {
+                    if let Some(ed) = editor.focused_editor_mut() { ed.home(); }
+                    true
+                }
+                KeyCode::End => {
+                    if let Some(ed) = editor.focused_editor_mut() { ed.end(); }
+                    true
+                }
+                KeyCode::Delete => {
+                    if let Some(ed) = editor.focused_editor_mut() { ed.delete(); }
+                    true
+                }
+                KeyCode::Char('w') if mods.contains(KeyModifiers::CONTROL) => {
+                    if let Some(ed) = editor.focused_editor_mut() { ed.kill_word_back(); }
+                    true
+                }
+                KeyCode::Char('u') if mods.contains(KeyModifiers::CONTROL) => {
+                    if let Some(ed) = editor.focused_editor_mut() { ed.kill_to_home(); }
+                    true
+                }
+                KeyCode::Char('k') if mods.contains(KeyModifiers::CONTROL) => {
+                    if let Some(ed) = editor.focused_editor_mut() { ed.kill_to_end(); }
+                    true
+                }
+                KeyCode::Char('a') if mods.contains(KeyModifiers::CONTROL) => {
+                    if let Some(ed) = editor.focused_editor_mut() { ed.home(); }
+                    true
+                }
+                KeyCode::Char('e') if mods.contains(KeyModifiers::CONTROL) => {
+                    if let Some(ed) = editor.focused_editor_mut() { ed.end(); }
+                    true
+                }
+                KeyCode::Char('b') if mods.contains(KeyModifiers::CONTROL) => {
+                    if let Some(ed) = editor.focused_editor_mut() { ed.left(); }
+                    true
+                }
+                KeyCode::Char('f') if mods.contains(KeyModifiers::CONTROL) => {
+                    if let Some(ed) = editor.focused_editor_mut() { ed.right(); }
+                    true
+                }
+                KeyCode::Backspace if mods.contains(KeyModifiers::ALT) => {
+                    if let Some(ed) = editor.focused_editor_mut() { ed.kill_word_back(); }
+                    true
+                }
+                _ => false,
+            };
+            if handled {
+                return;
+            }
+        }
+    }
     match code {
         KeyCode::Esc => {
             // First Esc exits edit mode (if active); a second closes the modal.
@@ -459,6 +615,9 @@ fn handle_metadata_key(app: &mut App, code: KeyCode, mods: KeyModifiers) {
                 Some(e) => e,
                 None => return,
             };
+            // Capture pre-edit state so the whole metadata commit is one undo
+            // step (header field changes + chapter add/rename/delete).
+            app.push_undo();
             let result = editor.commit_all(&mut app.cast);
             match result {
                 Ok(()) => {
@@ -472,11 +631,11 @@ fn handle_metadata_key(app: &mut App, code: KeyCode, mods: KeyModifiers) {
                         app.reindex();
                     }
                     app.mode = Mode::Normal;
-                    app.status = "metadata applied".into();
+                    app.info("metadata applied");
                 }
                 Err(e) => {
                     editor.error = Some(e.clone());
-                    app.status = format!("error: {}", e);
+                    app.error(format!("error: {}", e));
                     app.metadata = Some(editor);
                 }
             }
@@ -499,7 +658,8 @@ fn handle_metadata_key(app: &mut App, code: KeyCode, mods: KeyModifiers) {
                         'e' => e.editing = true,
                         'd' if e.focused_chapter().is_some() => {
                             if let Some(t) = e.delete_focused_chapter() {
-                                app.status = format!("chapter @ {:.2}s deleted", t);
+                                let msg = format!("chapter @ {:.2}s deleted", t);
+                                app.info(msg);
                             }
                         }
                         _ => {}
@@ -511,15 +671,15 @@ fn handle_metadata_key(app: &mut App, code: KeyCode, mods: KeyModifiers) {
     }
 }
 
-fn handle_marker_input_key(app: &mut App, code: KeyCode, _mods: KeyModifiers) {
+fn handle_marker_input_key(app: &mut App, code: KeyCode, mods: KeyModifiers) {
     match code {
         KeyCode::Esc => {
             app.mode = Mode::Normal;
             app.marker_input_buf.clear();
-            app.status = "marker cancelled".into();
+            app.info("marker cancelled");
         }
         KeyCode::Enter => {
-            let label = std::mem::take(&mut app.marker_input_buf);
+            let label = app.marker_input_buf.take();
             let t = app.marker_input_time;
             app.mode = Mode::Normal;
             app.push_undo();
@@ -533,16 +693,49 @@ fn handle_marker_input_key(app: &mut App, code: KeyCode, _mods: KeyModifiers) {
                 .sort_by(|a, b| a.time.partial_cmp(&b.time).unwrap_or(std::cmp::Ordering::Equal));
             app.dirty = true;
             app.reindex();
-            app.status = if label.is_empty() {
+            let msg = if label.is_empty() {
                 format!("marker @ {:.2}s", t)
             } else {
                 format!("marker @ {:.2}s: {:?}", t, label)
             };
+            app.info(msg);
         }
+        KeyCode::Left => app.marker_input_buf.left(),
+        KeyCode::Right => app.marker_input_buf.right(),
+        KeyCode::Home => app.marker_input_buf.home(),
+        KeyCode::End => app.marker_input_buf.end(),
+        KeyCode::Delete => app.marker_input_buf.delete(),
         KeyCode::Backspace => {
-            app.marker_input_buf.pop();
+            if mods.contains(KeyModifiers::ALT) {
+                app.marker_input_buf.kill_word_back();
+            } else {
+                app.marker_input_buf.backspace();
+            }
         }
-        KeyCode::Char(c) => app.marker_input_buf.push(c),
+        KeyCode::Char('w') if mods.contains(KeyModifiers::CONTROL) => {
+            app.marker_input_buf.kill_word_back();
+        }
+        KeyCode::Char('u') if mods.contains(KeyModifiers::CONTROL) => {
+            app.marker_input_buf.kill_to_home();
+        }
+        KeyCode::Char('k') if mods.contains(KeyModifiers::CONTROL) => {
+            app.marker_input_buf.kill_to_end();
+        }
+        KeyCode::Char('a') if mods.contains(KeyModifiers::CONTROL) => {
+            app.marker_input_buf.home();
+        }
+        KeyCode::Char('e') if mods.contains(KeyModifiers::CONTROL) => {
+            app.marker_input_buf.end();
+        }
+        KeyCode::Char('b') if mods.contains(KeyModifiers::CONTROL) => {
+            app.marker_input_buf.left();
+        }
+        KeyCode::Char('f') if mods.contains(KeyModifiers::CONTROL) => {
+            app.marker_input_buf.right();
+        }
+        KeyCode::Char(c) if !mods.contains(KeyModifiers::CONTROL) => {
+            app.marker_input_buf.insert(c);
+        }
         _ => {}
     }
 }

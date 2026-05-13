@@ -91,6 +91,7 @@ mod tests {
                     data: "x".to_string(),
                 })
                 .collect(),
+            source_version: 2,
         }
     }
 

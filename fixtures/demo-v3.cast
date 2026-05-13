@@ -1,0 +1,9 @@
+{"version": 3, "term": {"cols": 80, "rows": 24, "type": "xterm-256color", "theme": {"fg": "#dfbf8e", "bg": "#282828", "palette": "#000000:#ff0000:#00ff00:#ffff00:#0000ff:#ff00ff:#00ffff:#ffffff:#808080:#ff8080:#80ff80:#ffff80:#8080ff:#ff80ff:#80ffff:#c0c0c0"}}, "timestamp": 1700000000, "idle_time_limit": 2.0, "title": "castcut v3 demo", "env": {"SHELL": "/bin/zsh", "TERM": "xterm-256color"}}
+[0.25, "o", "\u001b[1;32m$\u001b[0m echo hello v3\r\n"]
+[0.5, "o", "hello v3\r\n"]
+[0.2, "o", "\u001b[1;32m$\u001b[0m "]
+[3.0, "m", "midpoint"]
+[1.5, "o", "ls\r\nCargo.toml  fixtures  src\r\n"]
+[0.5, "r", "100x30"]
+[1.0, "o", "\u001b[1;32m$\u001b[0m exit\r\n"]
+[0.05, "x", "0"]

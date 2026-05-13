@@ -8,6 +8,7 @@ use crate::snapshot::SnapshotIndex;
 
 pub enum CommandResult {
     Ok(String),
+    Warn(String),
     Err(String),
     Quit,
 }
@@ -210,9 +211,44 @@ pub const COMMANDS: &[CommandSpec] = &[
         shortcut: None,
     },
     CommandSpec {
+        name: "chap-next",
+        usage: ":chap-next",
+        description: "seek to the next chapter marker",
+        needs_args: false,
+        shortcut: Some(">"),
+    },
+    CommandSpec {
+        name: "chap-prev",
+        usage: ":chap-prev",
+        description: "seek to the previous chapter marker",
+        needs_args: false,
+        shortcut: Some("<"),
+    },
+    CommandSpec {
         name: "write",
         usage: ":write [PATH]",
-        description: "save the edited cast",
+        description: "save the edited cast (~ expands; :write! to mkdir -p)",
+        needs_args: false,
+        shortcut: None,
+    },
+    CommandSpec {
+        name: "write!",
+        usage: ":write! [PATH]",
+        description: "save, creating any missing parent directories",
+        needs_args: false,
+        shortcut: None,
+    },
+    CommandSpec {
+        name: "wq",
+        usage: ":wq [PATH]",
+        description: "save and quit",
+        needs_args: false,
+        shortcut: None,
+    },
+    CommandSpec {
+        name: "wq!",
+        usage: ":wq! [PATH]",
+        description: "save (mkdir -p as needed) and quit",
         needs_args: false,
         shortcut: None,
     },
@@ -226,14 +262,27 @@ pub const COMMANDS: &[CommandSpec] = &[
     CommandSpec {
         name: "quit",
         usage: ":quit",
-        description: "exit without saving",
+        description: "exit (refuses if unsaved; :quit! to force)",
         needs_args: false,
         shortcut: Some("q"),
+    },
+    CommandSpec {
+        name: "quit!",
+        usage: ":quit!",
+        description: "exit without saving, discarding unsaved changes",
+        needs_args: false,
+        shortcut: Some("Q"),
     },
 ];
 
 /// Aliases — typed prefix → canonical name. Not shown in suggestions.
-const ALIASES: &[(&str, &str)] = &[("w", "write"), ("q", "quit"), ("clear-marks", "unmark")];
+const ALIASES: &[(&str, &str)] = &[
+    ("w", "write"),
+    ("w!", "write!"),
+    ("q", "quit"),
+    ("q!", "quit!"),
+    ("clear-marks", "unmark"),
+];
 
 fn resolve_alias(name: &str) -> &str {
     for (a, full) in ALIASES {
@@ -291,20 +340,26 @@ pub fn execute(app: &mut App, line: &str) -> CommandResult {
     let args: Vec<&str> = parts.collect();
     match cmd {
         // exit / save
-        "quit" => CommandResult::Quit,
-        "write" => {
-            let path = args
-                .first()
-                .map(std::path::PathBuf::from)
-                .unwrap_or_else(|| app.source_path.clone());
-            match app.cast.save(&path) {
-                Ok(_) => {
-                    app.dirty = false;
-                    CommandResult::Ok(format!("wrote {}", path.display()))
-                }
-                Err(e) => CommandResult::Err(format!("write failed: {}", e)),
+        "quit" => {
+            if app.dirty {
+                CommandResult::Warn(
+                    "unsaved changes (`:write` to save, `:quit!`/`Q` to force)".into(),
+                )
+            } else {
+                CommandResult::Quit
             }
         }
+        "quit!" => CommandResult::Quit,
+        "write" => do_write(app, args.first().copied(), false),
+        "write!" => do_write(app, args.first().copied(), true),
+        "wq" => match do_write(app, args.first().copied(), false) {
+            CommandResult::Ok(_) => CommandResult::Quit,
+            other => other,
+        },
+        "wq!" => match do_write(app, args.first().copied(), true) {
+            CommandResult::Ok(_) => CommandResult::Quit,
+            other => other,
+        },
 
         // playback
         "play" => {
@@ -432,6 +487,7 @@ pub fn execute(app: &mut App, line: &str) -> CommandResult {
         }
         "title" => {
             let title = args.join(" ");
+            app.push_undo();
             app.cast.header.title = if title.is_empty() {
                 None
             } else {
@@ -442,6 +498,7 @@ pub fn execute(app: &mut App, line: &str) -> CommandResult {
         }
         "description" => {
             let text = args.join(" ");
+            app.push_undo();
             app.cast.header.description = if text.is_empty() {
                 None
             } else {
@@ -455,6 +512,7 @@ pub fn execute(app: &mut App, line: &str) -> CommandResult {
                 Some(v) if v >= 0.0 => v,
                 _ => return CommandResult::Err("usage: :idle SECONDS".into()),
             };
+            app.push_undo();
             app.cast.header.idle_time_limit = Some(v);
             app.dirty = true;
             CommandResult::Ok(format!("idle_time_limit = {}", v))
@@ -467,6 +525,7 @@ pub fn execute(app: &mut App, line: &str) -> CommandResult {
                 },
                 None => app.playback.current_time,
             };
+            app.push_undo();
             app.cast.header.thumbnail = Some(t);
             app.dirty = true;
             CommandResult::Ok(format!("thumbnail @ {:.2}s", t))
@@ -516,11 +575,14 @@ pub fn execute(app: &mut App, line: &str) -> CommandResult {
                 None => CommandResult::Err("no markers to remove".into()),
             }
         }
+        "chap-next" => seek_to_chapter(app, true),
+        "chap-prev" => seek_to_chapter(app, false),
         "export" => {
-            let path: std::path::PathBuf = match args.first() {
-                Some(p) => p.into(),
+            let raw = match args.first() {
+                Some(p) => *p,
                 None => return CommandResult::Err("usage: :export PATH".into()),
             };
+            let path = expand_path(raw);
             let (a, b) = app.selection();
             let out = export_selection(&app.cast, a, b, &app.snapshots);
             match out.save(&path) {
@@ -536,6 +598,58 @@ pub fn execute(app: &mut App, line: &str) -> CommandResult {
         }
 
         other => CommandResult::Err(format!("unknown command: {}", other)),
+    }
+}
+
+/// Expand a leading `~` (alone or as `~/...`) against `$HOME`. Anything else
+/// passes through untouched. We intentionally don't resolve `~user` — that
+/// requires platform lookups we'd rather not pull in for a TUI editor.
+pub fn expand_path(input: &str) -> std::path::PathBuf {
+    if input == "~" {
+        if let Ok(home) = std::env::var("HOME") {
+            return std::path::PathBuf::from(home);
+        }
+    }
+    if let Some(rest) = input.strip_prefix("~/") {
+        if let Ok(home) = std::env::var("HOME") {
+            return std::path::PathBuf::from(home).join(rest);
+        }
+    }
+    std::path::PathBuf::from(input)
+}
+
+/// Shared body of `:write` and `:write!`. `force` enables `mkdir -p` on the
+/// destination's parent directory.
+fn do_write(app: &mut App, path_arg: Option<&str>, force: bool) -> CommandResult {
+    let path = match path_arg {
+        Some(p) => expand_path(p),
+        None => app.source_path.clone(),
+    };
+    if force {
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                if let Err(e) = std::fs::create_dir_all(parent) {
+                    return CommandResult::Err(format!(
+                        "mkdir -p {} failed: {}",
+                        parent.display(),
+                        e
+                    ));
+                }
+            }
+        }
+    }
+    app.cast.refresh_duration();
+    match app.cast.save(&path) {
+        Ok(_) => {
+            app.dirty = false;
+            CommandResult::Ok(format!(
+                "wrote {} ({} events, {:.2}s)",
+                path.display(),
+                app.cast.events.len(),
+                app.cast.duration()
+            ))
+        }
+        Err(e) => CommandResult::Err(format!("write failed: {}", e)),
     }
 }
 
@@ -561,15 +675,74 @@ fn export_selection(cast: &Cast, a: f64, b: f64, snapshots: &SnapshotIndex) -> C
             });
         }
     }
-    Cast {
+    let mut out = Cast {
         header: cast.header.clone(),
         events,
+        source_version: cast.source_version,
+    };
+    out.refresh_duration();
+    out
+}
+
+/// Shared body of `:chap-next` / `:chap-prev` and the `<`/`>` keybinds.
+/// `forward = true` jumps to the next marker after the playhead; otherwise the previous.
+pub fn seek_to_chapter(app: &mut App, forward: bool) -> CommandResult {
+    let now = app.playback.current_time;
+    let target = if forward {
+        app.cast.next_marker_after(now)
+    } else {
+        app.cast.prev_marker_before(now)
+    };
+    let any = app
+        .cast
+        .events
+        .iter()
+        .any(|e| matches!(e.kind, EventKind::Marker));
+    let dir = if forward { "next" } else { "previous" };
+    let arrow = if forward { '→' } else { '←' };
+    match target {
+        Some(t) => {
+            app.seek(t);
+            let label_part = match app.cast.marker_label_at(t) {
+                Some(l) if !l.is_empty() => format!(": {:?}", l),
+                _ => String::new(),
+            };
+            CommandResult::Ok(format!("{} chapter @ {:.2}s{}", arrow, t, label_part))
+        }
+        None if !any => CommandResult::Err("no chapter markers".into()),
+        None => CommandResult::Err(format!("no {} chapter", dir)),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::app::App;
+    use crate::cast::{Event, EventKind, Header};
+    use std::path::PathBuf;
+
+    fn make_app(events: Vec<Event>) -> App {
+        let cast = Cast {
+            header: Header::default(),
+            events,
+            source_version: 2,
+        };
+        App::new(cast, PathBuf::from("/tmp/castcut_test.cast"))
+    }
+
+    fn unique_tmp(name: &str) -> PathBuf {
+        let mut p = std::env::temp_dir();
+        p.push(format!(
+            "castcut_{}_{}_{}.cast",
+            name,
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        p
+    }
 
     #[test]
     fn suggestions_empty_prefix_returns_all() {
@@ -593,6 +766,201 @@ mod tests {
         assert_eq!(longest_common_prefix(&m), "mark");
         let qa = suggestions("qua");
         assert_eq!(longest_common_prefix(&qa), "quantize"); // unique match
+    }
+
+    #[test]
+    fn title_edit_pushes_undo_and_can_be_reversed() {
+        let mut app = make_app(vec![]);
+        assert!(app.cast.header.title.is_none());
+        match execute(&mut app, "title hello") {
+            CommandResult::Ok(_) => {}
+            other => panic!("unexpected: {:?}", match other {
+                CommandResult::Ok(s) | CommandResult::Warn(s) | CommandResult::Err(s) => s,
+                CommandResult::Quit => "Quit".into(),
+            }),
+        }
+        assert_eq!(app.cast.header.title.as_deref(), Some("hello"));
+        assert!(app.dirty);
+        assert!(app.undo(), "undo should succeed");
+        assert!(app.cast.header.title.is_none());
+    }
+
+    #[test]
+    fn thumbnail_edit_is_undoable() {
+        let mut app = make_app(vec![]);
+        let _ = execute(&mut app, "thumbnail 4.5");
+        assert_eq!(app.cast.header.thumbnail, Some(4.5));
+        app.undo();
+        assert!(app.cast.header.thumbnail.is_none());
+    }
+
+    #[test]
+    fn dirty_quit_refuses_clean_quit_allows() {
+        let mut app = make_app(vec![]);
+        app.dirty = true;
+        match execute(&mut app, "quit") {
+            CommandResult::Warn(_) => {}
+            _ => panic!("expected dirty quit to warn"),
+        }
+        match execute(&mut app, "quit!") {
+            CommandResult::Quit => {}
+            _ => panic!("quit! should always quit"),
+        }
+        app.dirty = false;
+        match execute(&mut app, "quit") {
+            CommandResult::Quit => {}
+            _ => panic!("clean quit should succeed"),
+        }
+    }
+
+    #[test]
+    fn wq_writes_then_quits() {
+        let mut app = make_app(vec![]);
+        let path = unique_tmp("wq");
+        match execute(&mut app, &format!("wq {}", path.display())) {
+            CommandResult::Quit => {}
+            other => panic!(
+                "expected Quit, got {:?}",
+                match other {
+                    CommandResult::Ok(s) | CommandResult::Warn(s) | CommandResult::Err(s) => s,
+                    CommandResult::Quit => "Quit".into(),
+                }
+            ),
+        }
+        assert!(path.exists());
+        assert!(!app.dirty);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn wq_propagates_write_failure_without_quitting() {
+        let bad = std::env::temp_dir().join(format!(
+            "castcut_wq_fail_{}/nested/x.cast",
+            std::process::id()
+        ));
+        let mut app = make_app(vec![]);
+        match execute(&mut app, &format!("wq {}", bad.display())) {
+            CommandResult::Err(_) => {}
+            CommandResult::Quit => panic!("wq should not quit on write failure"),
+            other => panic!(
+                "expected Err, got {:?}",
+                match other {
+                    CommandResult::Ok(s) | CommandResult::Warn(s) | CommandResult::Err(s) => s,
+                    CommandResult::Quit => "Quit".into(),
+                }
+            ),
+        }
+    }
+
+    #[test]
+    fn write_refreshes_header_duration() {
+        let mut app = make_app(vec![Event {
+            time: 3.25,
+            kind: EventKind::Output,
+            data: "hi".into(),
+        }]);
+        assert!(app.cast.header.duration.is_none());
+        let path = unique_tmp("dur");
+        let cmd = format!("write {}", path.display());
+        let _ = execute(&mut app, &cmd);
+        assert_eq!(app.cast.header.duration, Some(3.25));
+        // And the on-disk header should agree.
+        let reloaded = Cast::load(&path).expect("reload");
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(reloaded.header.duration, Some(3.25));
+    }
+
+    #[test]
+    fn bang_write_creates_missing_parents_plain_write_does_not() {
+        let parent = std::env::temp_dir().join(format!(
+            "castcut_mkdir_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let nested = parent.join("nested/dir");
+        let target = nested.join("out.cast");
+        assert!(!nested.exists());
+
+        let mut app = make_app(vec![]);
+        // Plain write should fail because the parent dirs don't exist.
+        match execute(&mut app, &format!("write {}", target.display())) {
+            CommandResult::Err(_) => {}
+            _ => panic!("expected plain write to fail with missing dirs"),
+        }
+        assert!(!target.exists());
+        // write! should mkdir -p and succeed.
+        match execute(&mut app, &format!("write! {}", target.display())) {
+            CommandResult::Ok(_) => {}
+            CommandResult::Warn(e) | CommandResult::Err(e) => {
+                panic!("write! failed: {}", e)
+            }
+            CommandResult::Quit => panic!("unexpected Quit"),
+        }
+        assert!(target.exists());
+        let _ = std::fs::remove_dir_all(&parent);
+    }
+
+    #[test]
+    fn tilde_in_write_path_expands() {
+        // Only run if HOME is set (it is on every platform we target).
+        let Ok(home) = std::env::var("HOME") else {
+            return;
+        };
+        let name = format!(
+            "castcut_tilde_{}_{}.cast",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        );
+        let mut app = make_app(vec![]);
+        let _ = execute(&mut app, &format!("write ~/{}", name));
+        let expected = std::path::PathBuf::from(home).join(&name);
+        assert!(expected.exists(), "tilde should expand to $HOME");
+        let _ = std::fs::remove_file(&expected);
+    }
+
+    #[test]
+    fn chap_next_and_prev_seek_between_markers() {
+        let mut app = make_app(vec![
+            Event { time: 1.0, kind: EventKind::Marker, data: "a".into() },
+            Event { time: 5.0, kind: EventKind::Marker, data: "b".into() },
+            Event { time: 9.0, kind: EventKind::Marker, data: "".into() },
+        ]);
+        // Start at 0 — next should hit 1.0
+        let _ = execute(&mut app, "chap-next");
+        assert!((app.playback.current_time - 1.0).abs() < 1e-6);
+        // → 5.0
+        let _ = execute(&mut app, "chap-next");
+        assert!((app.playback.current_time - 5.0).abs() < 1e-6);
+        // → 9.0
+        let _ = execute(&mut app, "chap-next");
+        assert!((app.playback.current_time - 9.0).abs() < 1e-6);
+        // No more after.
+        match execute(&mut app, "chap-next") {
+            CommandResult::Err(s) => assert!(s.contains("next")),
+            _ => panic!("expected no-next-chapter error"),
+        }
+        // And prev walks back.
+        let _ = execute(&mut app, "chap-prev");
+        assert!((app.playback.current_time - 5.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn chap_next_with_no_markers_errors() {
+        let mut app = make_app(vec![Event {
+            time: 1.0,
+            kind: EventKind::Output,
+            data: "x".into(),
+        }]);
+        match execute(&mut app, "chap-next") {
+            CommandResult::Err(s) => assert!(s.contains("no chapter markers")),
+            _ => panic!("expected no-markers error"),
+        }
     }
 
     #[test]

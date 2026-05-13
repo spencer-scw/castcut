@@ -204,6 +204,7 @@ mod tests {
                     data: d.to_string(),
                 })
                 .collect(),
+            source_version: 2,
         }
     }
 

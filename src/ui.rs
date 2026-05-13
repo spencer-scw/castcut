@@ -1,10 +1,10 @@
 //! Ratatui rendering. One module for now — split later as widgets grow.
 
-use crate::app::{App, Mode};
+use crate::app::{App, Mode, StatusKind};
 use crate::command;
 use avt::Vt;
 use ratatui::Frame;
-use ratatui::layout::{Constraint, Direction, Layout, Rect};
+use ratatui::layout::{Constraint, Direction, Layout, Position, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph, Widget};
@@ -442,7 +442,23 @@ fn render_status(frame: &mut Frame, area: Rect, app: &App) {
             Style::default().fg(Color::Green),
         ));
     }
-    spans.push(Span::raw(app.status.as_str()));
+    let status_style = match app.status_kind {
+        StatusKind::Info => Style::default(),
+        StatusKind::Warn => Style::default().fg(Color::Yellow),
+        StatusKind::Error => Style::default()
+            .fg(Color::Red)
+            .add_modifier(Modifier::BOLD),
+    };
+    // Severity glyph so the kind is obvious even on monochrome / colorblind setups.
+    let glyph = match app.status_kind {
+        StatusKind::Info => "",
+        StatusKind::Warn => "⚠ ",
+        StatusKind::Error => "✖ ",
+    };
+    if !glyph.is_empty() {
+        spans.push(Span::styled(glyph, status_style));
+    }
+    spans.push(Span::styled(app.status.as_str(), status_style));
     let p = Paragraph::new(Line::from(spans));
     frame.render_widget(p, area);
 }
@@ -496,18 +512,11 @@ fn render_metadata_modal(frame: &mut Frame, parent: Rect, app: &App) {
             Style::default()
         };
         let value = &editor.field_buffers[i];
-        let mut spans = vec![
+        let spans = vec![
             Span::styled(marker, label_style),
             Span::styled(format!("{:>16}: ", field.label()), label_style),
             Span::styled(value.as_str(), value_style),
         ];
-        // Caret only appears in edit mode.
-        if editing {
-            spans.push(Span::styled(
-                "_",
-                Style::default().add_modifier(Modifier::SLOW_BLINK),
-            ));
-        }
         lines.push(Line::from(spans));
     }
 
@@ -537,18 +546,11 @@ fn render_metadata_modal(frame: &mut Frame, parent: Rect, app: &App) {
             } else {
                 Style::default()
             };
-            let mut spans = vec![
+            let spans = vec![
                 Span::styled(marker, label_style),
                 Span::styled(format!("{:>10.2}s  ", ch.time), label_style),
                 Span::styled(ch.label.as_str(), value_style),
             ];
-            // Only show the typing caret when we're actually in edit mode.
-            if editing {
-                spans.push(Span::styled(
-                    "_",
-                    Style::default().add_modifier(Modifier::SLOW_BLINK),
-                ));
-            }
             lines.push(Line::from(spans));
         }
     }
@@ -588,6 +590,21 @@ fn render_metadata_modal(frame: &mut Frame, parent: Rect, app: &App) {
     }
     lines.push(Line::from(hint));
     frame.render_widget(Paragraph::new(lines), inner);
+
+    // When a row is in edit mode, park the terminal cursor over its buffer.
+    // Field rows: marker (2) + label `{:>16}: ` (18) = 20 cols of prefix.
+    // Chapter rows: marker (2) + time `{:>10.2}s  ` (13) = 15 cols of prefix.
+    if editor.editing {
+        let nf = Field::ALL.len();
+        if let Some(k) = editor.focused_chapter() {
+            let cursor = editor.chapters[k].label.cursor_col();
+            let row = (nf as u16) + 2 + (k as u16); // blank + "chapters:" + k
+            place_cursor(frame, inner, 15, row, cursor);
+        } else if editor.focus < nf {
+            let cursor = editor.field_buffers[editor.focus].cursor_col();
+            place_cursor(frame, inner, 20, editor.focus as u16, cursor);
+        }
+    }
 }
 
 fn render_marker_input_modal(frame: &mut Frame, parent: Rect, app: &App) {
@@ -611,11 +628,12 @@ fn render_marker_input_modal(frame: &mut Frame, parent: Rect, app: &App) {
                 Style::default().fg(Color::Magenta).add_modifier(Modifier::BOLD),
             ),
             Span::raw(app.marker_input_buf.as_str()),
-            Span::styled("_", Style::default().add_modifier(Modifier::SLOW_BLINK)),
         ]),
         Line::from(""),
     ];
     frame.render_widget(Paragraph::new(lines), inner);
+    // "  name: " is 8 cells; the buffer sits on the second line of the modal.
+    place_cursor(frame, inner, 8, 1, app.marker_input_buf.cursor_col());
 }
 
 /// Build the Normal-mode hint line as styled spans. Keys are cyan; their
@@ -630,6 +648,7 @@ fn build_hint_spans() -> Vec<Span<'static>> {
         (",/.", "speed"),
         ("/", "search"),
         ("m", "marker"),
+        ("</>", "chapter"),
         ("M", "metadata"),
         ("T", "thumbnail"),
         (":", "command"),
@@ -653,6 +672,7 @@ fn render_command_palette(frame: &mut Frame, command_line: Rect, app: &App) {
     // Filter by the frozen prefix while cycling; otherwise by the live buffer.
     let prefix = app.palette_prefix.clone().unwrap_or_else(|| {
         app.command_buf
+            .as_str()
             .split_whitespace()
             .next()
             .unwrap_or("")
@@ -710,29 +730,45 @@ fn render_command_palette(frame: &mut Frame, command_line: Rect, app: &App) {
 }
 
 fn render_command_line(frame: &mut Frame, area: Rect, app: &App) {
+    // Both prompts use a 2-space leading pad + 1-char prompt glyph (`:` or `/`),
+    // so the user's buffer starts at column 3 within `area`.
+    const PROMPT_COLS: u16 = 3;
     match app.mode {
         Mode::Command => {
-            // Leading pad to align the `:` prompt with the colons in the
-            // hint line above (e.g. ` : palette`).
             let line = Line::from(vec![
                 Span::raw("  "),
                 Span::styled(":", Style::default().fg(Color::Yellow)),
                 Span::raw(app.command_buf.as_str()),
-                Span::styled("_", Style::default().add_modifier(Modifier::SLOW_BLINK)),
             ]);
             frame.render_widget(Paragraph::new(line), area);
+            place_cursor(frame, area, PROMPT_COLS, 0, app.command_buf.cursor_col());
         }
         Mode::Search => {
             let line = Line::from(vec![
                 Span::raw("  "),
                 Span::styled("/", Style::default().fg(Color::Magenta)),
                 Span::raw(app.search_buf.as_str()),
-                Span::styled("_", Style::default().add_modifier(Modifier::SLOW_BLINK)),
             ]);
             frame.render_widget(Paragraph::new(line), area);
+            place_cursor(frame, area, PROMPT_COLS, 0, app.search_buf.cursor_col());
         }
         _ => {
             frame.render_widget(Paragraph::new(Line::from(build_hint_spans())), area);
         }
     }
+}
+
+/// Position the terminal cursor inside `area` at `(prefix_cols + col, row)`,
+/// clamped to the area's bounds.
+fn place_cursor(frame: &mut Frame, area: Rect, prefix_cols: u16, row: u16, col: usize) {
+    if area.width == 0 || area.height == 0 {
+        return;
+    }
+    let want_x = area.x.saturating_add(prefix_cols).saturating_add(col as u16);
+    let max_x = area.x + area.width - 1;
+    let x = want_x.min(max_x);
+    let want_y = area.y.saturating_add(row);
+    let max_y = area.y + area.height - 1;
+    let y = want_y.min(max_y);
+    frame.set_cursor_position(Position { x, y });
 }

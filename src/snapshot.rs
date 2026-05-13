@@ -253,6 +253,7 @@ mod tests {
                     data: "post".into(),
                 },
             ],
+            source_version: 2,
         };
         let idx = SnapshotIndex::build(&cast, 2.0);
         // The snapshot taken at or after t=3.0 should reflect new dims.

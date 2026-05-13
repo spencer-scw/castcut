@@ -3,6 +3,7 @@
 //! Enter commits the focused field/chapter back into the cast; Esc closes.
 
 use crate::cast::{Cast, EventKind, Header};
+use crate::line_editor::LineEditor;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Field {
@@ -45,12 +46,12 @@ pub struct ChapterEntry {
     /// Index in `cast.events` at the time the editor was opened.
     pub event_idx: usize,
     pub time: f64,
-    pub label: String,
+    pub label: LineEditor,
 }
 
 pub struct Editor {
     pub focus: usize,
-    pub field_buffers: Vec<String>,
+    pub field_buffers: Vec<LineEditor>,
     pub chapters: Vec<ChapterEntry>,
     pub error: Option<String>,
     /// True only while the focused row is in edit mode (typing modifies its
@@ -69,29 +70,47 @@ impl Editor {
             .map(|(i, e)| ChapterEntry {
                 event_idx: i,
                 time: e.time,
-                label: e.data.clone(),
+                label: LineEditor::from(e.data.clone()),
             })
             .collect();
         Editor {
             focus: 0,
             field_buffers: vec![
-                header.title.clone().unwrap_or_default(),
-                header.description.clone().unwrap_or_default(),
-                header
-                    .idle_time_limit
-                    .map(|v| format!("{}", v))
-                    .unwrap_or_default(),
-                header.width.to_string(),
-                header.height.to_string(),
-                header
-                    .thumbnail
-                    .map(|v| format!("{}", v))
-                    .unwrap_or_default(),
-                header.speed.map(|v| format!("{}", v)).unwrap_or_default(),
+                LineEditor::from(header.title.clone().unwrap_or_default()),
+                LineEditor::from(header.description.clone().unwrap_or_default()),
+                LineEditor::from(
+                    header
+                        .idle_time_limit
+                        .map(|v| format!("{}", v))
+                        .unwrap_or_default(),
+                ),
+                LineEditor::from(header.width.to_string()),
+                LineEditor::from(header.height.to_string()),
+                LineEditor::from(
+                    header
+                        .thumbnail
+                        .map(|v| format!("{}", v))
+                        .unwrap_or_default(),
+                ),
+                LineEditor::from(header.speed.map(|v| format!("{}", v)).unwrap_or_default()),
             ],
             chapters,
             error: None,
             editing: false,
+        }
+    }
+
+    /// The editor for the row currently focused — `None` if not in edit mode
+    /// or if no row is focusable. Lets ui/main pump char/arrow keys without
+    /// caring whether the focus is on a field or a chapter.
+    pub fn focused_editor_mut(&mut self) -> Option<&mut LineEditor> {
+        if !self.editing {
+            return None;
+        }
+        if let Some(i) = self.focused_chapter() {
+            Some(&mut self.chapters[i].label)
+        } else {
+            self.field_buffers.get_mut(self.focus)
         }
     }
 
@@ -140,23 +159,13 @@ impl Editor {
     }
 
     pub fn push_char(&mut self, c: char) {
-        if !self.editing {
-            return;
-        }
-        if let Some(i) = self.focused_chapter() {
-            self.chapters[i].label.push(c);
-        } else {
-            self.field_buffers[self.focus].push(c);
+        if let Some(ed) = self.focused_editor_mut() {
+            ed.insert(c);
         }
     }
     pub fn pop_char(&mut self) {
-        if !self.editing {
-            return;
-        }
-        if let Some(i) = self.focused_chapter() {
-            self.chapters[i].label.pop();
-        } else {
-            self.field_buffers[self.focus].pop();
+        if let Some(ed) = self.focused_editor_mut() {
+            ed.backspace();
         }
     }
 
@@ -167,7 +176,7 @@ impl Editor {
     pub fn commit_all(&mut self, cast: &mut Cast) -> Result<(), String> {
         for i in 0..Field::ALL.len() {
             if let Err(e) =
-                apply_field(Field::ALL[i], &self.field_buffers[i], &mut cast.header)
+                apply_field(Field::ALL[i], self.field_buffers[i].as_str(), &mut cast.header)
             {
                 self.focus = i;
                 self.error = Some(e.clone());
@@ -183,7 +192,7 @@ impl Editor {
             cast.events.push(crate::cast::Event {
                 time: ch.time,
                 kind: EventKind::Marker,
-                data: ch.label.clone(),
+                data: ch.label.as_str().to_string(),
             });
         }
         cast.events
@@ -273,6 +282,7 @@ mod tests {
         Cast {
             header: Header::default(),
             events,
+            source_version: 2,
         }
     }
 
@@ -280,10 +290,10 @@ mod tests {
     fn commit_all_applies_every_field() {
         let mut cast = make_cast(vec![]);
         let mut e = Editor::new(&cast);
-        e.field_buffers[0] = "new title".into();
-        e.field_buffers[1] = "a description".into();
-        e.field_buffers[3] = "120".into(); // width
-        e.field_buffers[5] = "3.5".into(); // thumbnail
+        e.field_buffers[0].set("new title");
+        e.field_buffers[1].set("a description");
+        e.field_buffers[3].set("120"); // width
+        e.field_buffers[5].set("3.5"); // thumbnail
         e.commit_all(&mut cast).unwrap();
         assert_eq!(cast.header.title.as_deref(), Some("new title"));
         assert_eq!(cast.header.description.as_deref(), Some("a description"));
@@ -296,7 +306,7 @@ mod tests {
         let mut cast = make_cast(vec![]);
         cast.header.title = Some("old".into());
         let mut e = Editor::new(&cast);
-        e.field_buffers[0] = "".into();
+        e.field_buffers[0].set("");
         e.commit_all(&mut cast).unwrap();
         assert_eq!(cast.header.title, None);
     }
@@ -305,7 +315,7 @@ mod tests {
     fn invalid_width_aborts_with_focus_on_error() {
         let mut cast = make_cast(vec![]);
         let mut e = Editor::new(&cast);
-        e.field_buffers[3] = "abc".into();
+        e.field_buffers[3].set("abc");
         let err = e.commit_all(&mut cast).unwrap_err();
         assert!(err.contains("width"));
         assert_eq!(cast.header.width, 80); // untouched
@@ -321,7 +331,7 @@ mod tests {
             data: "old".into(),
         }]);
         let mut e = Editor::new(&cast);
-        e.chapters[0].label = "renamed".into();
+        e.chapters[0].label.set("renamed");
         e.commit_all(&mut cast).unwrap();
         assert_eq!(cast.events[0].data, "renamed");
     }
@@ -364,7 +374,7 @@ mod tests {
 
     #[test]
     fn typing_requires_edit_mode_for_chapters_and_fields() {
-        let mut cast = make_cast(vec![Event {
+        let cast = make_cast(vec![Event {
             time: 1.0,
             kind: EventKind::Marker,
             data: "name".into(),
@@ -372,17 +382,17 @@ mod tests {
         let mut e = Editor::new(&cast);
         // Field (focus=0 → title): typing in nav mode is a no-op.
         e.push_char('X');
-        assert_eq!(e.field_buffers[0], "");
+        assert_eq!(e.field_buffers[0].as_str(), "");
         e.editing = true;
         e.push_char('A');
-        assert_eq!(e.field_buffers[0], "A");
+        assert_eq!(e.field_buffers[0].as_str(), "A");
         // Chapter: same rule.
         e.editing = false;
         e.focus = Field::ALL.len();
         e.push_char('X');
-        assert_eq!(e.chapters[0].label, "name");
+        assert_eq!(e.chapters[0].label.as_str(), "name");
         e.editing = true;
         e.push_char('!');
-        assert_eq!(e.chapters[0].label, "name!");
+        assert_eq!(e.chapters[0].label.as_str(), "name!");
     }
 }

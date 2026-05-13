@@ -1,4 +1,4 @@
-{"version":2,"width":80,"height":24,"timestamp":1700000000,"idle_time_limit":2.0,"title":"castcut demo","env":{"SHELL":"/bin/zsh","TERM":"xterm-256color"}}
+{"version":2,"width":80,"height":24,"timestamp":1700000000,"duration":13.0,"idle_time_limit":2.0,"title":"castcut demo","description":"this is a description","env":{"SHELL":"/bin/zsh","TERM":"xterm-256color"}}
 [0.1,"o","\u001b[1;32m$\u001b[0m "]
 [0.5,"o","e"]
 [0.62,"o","c"]
@@ -23,12 +23,6 @@
 [6.1000000000000005,"o"," "]
 [6.220000000000001,"o","3"]
 [6.340000000000001,"o","\r\n"]
-[9.4,"o","\u001b[1;32m$\u001b[0m "]
-[9.8,"o","l"]
-[9.92,"o","s"]
-[10.04,"o","\r\n"]
-[10.2,"o","Cargo.toml  fixtures  src  target\r\n"]
+[10.0,"o","\u001b[31merror:\u001b[0m something went wrong\r\n"]
 [10.5,"o","\u001b[1;32m$\u001b[0m "]
-[12.0,"o","\u001b[31merror:\u001b[0m something went wrong\r\n"]
-[12.5,"o","\u001b[1;32m$\u001b[0m "]
-[15.0,"o","exit\r\n"]
+[13.0,"o","exit\r\n"]
