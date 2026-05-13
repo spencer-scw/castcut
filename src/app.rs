@@ -1,4 +1,5 @@
-use crate::cast::{Cast, Event};
+use crate::cast::{Cast, Event, Header};
+use crate::line_editor::LineEditor;
 use crate::metadata::Editor as MetadataEditor;
 use crate::playback::Playback;
 pub use crate::search::{Match, SearchMode};
@@ -32,6 +33,7 @@ const UNDO_DEPTH: usize = 32;
 
 #[derive(Clone)]
 struct UndoFrame {
+    header: Header,
     events: Vec<Event>,
     mark_in: Option<f64>,
     mark_out: Option<f64>,
@@ -47,6 +49,15 @@ pub enum Mode {
     MarkerInput,
 }
 
+/// Severity tag on the status-line message. Drives the foreground color.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum StatusKind {
+    #[default]
+    Info,
+    Warn,
+    Error,
+}
+
 pub struct App {
     pub cast: Cast,
     pub vt: Vt,
@@ -56,7 +67,7 @@ pub struct App {
     pub mode: Mode,
     pub mark_in: Option<f64>,
     pub mark_out: Option<f64>,
-    pub command_buf: String,
+    pub command_buf: LineEditor,
     /// When `Some(i)`, the i-th filtered command suggestion is "active":
     /// shown highlighted, and Enter commits it instead of executing.
     pub palette_highlight: Option<usize>,
@@ -76,15 +87,16 @@ pub struct App {
     pub history_pos: Option<usize>,
     /// What was in `command_buf` before the user started ↑/↓ history nav.
     pub saved_buf: String,
-    pub search_buf: String,
+    pub search_buf: LineEditor,
     /// Active search (query + match list + cursor). `None` means no search has
     /// been performed (or it was cleared).
     pub search: Option<SearchState>,
     /// Buffer + target time for the chapter-marker prompt modal.
-    pub marker_input_buf: String,
+    pub marker_input_buf: LineEditor,
     pub marker_input_time: f64,
     pub seek_step: f64,
     pub status: String,
+    pub status_kind: StatusKind,
     pub source_path: PathBuf,
     pub dirty: bool,
     pub should_quit: bool,
@@ -110,19 +122,20 @@ impl App {
             mode: Mode::Normal,
             mark_in: None,
             mark_out: None,
-            command_buf: String::new(),
+            command_buf: LineEditor::new(),
             palette_highlight: None,
             palette_prefix: None,
             palette_scroll: 0,
             command_history: Vec::new(),
             history_pos: None,
             saved_buf: String::new(),
-            search_buf: String::new(),
+            search_buf: LineEditor::new(),
             search: None,
-            marker_input_buf: String::new(),
+            marker_input_buf: LineEditor::new(),
             marker_input_time: 0.0,
             seek_step: 1.0,
             status: "loaded".to_string(),
+            status_kind: StatusKind::Info,
             source_path,
             dirty: false,
             should_quit: false,
@@ -131,6 +144,26 @@ impl App {
             undo: Vec::new(),
             redo: Vec::new(),
         }
+    }
+
+    /// Set the status line to `s` with severity Info (default green/white).
+    pub fn info<S: Into<String>>(&mut self, s: S) {
+        self.status = s.into();
+        self.status_kind = StatusKind::Info;
+    }
+
+    /// Set the status line to `s` with severity Warn (yellow). Use for soft
+    /// no-ops ("nothing to undo", "no further match") and unsaved-buffer guards.
+    pub fn warn<S: Into<String>>(&mut self, s: S) {
+        self.status = s.into();
+        self.status_kind = StatusKind::Warn;
+    }
+
+    /// Set the status line to `s` with severity Error (red). Use for failed
+    /// commands and validation errors.
+    pub fn error<S: Into<String>>(&mut self, s: S) {
+        self.status = s.into();
+        self.status_kind = StatusKind::Error;
     }
 
     /// Open the metadata editor, seeding its buffers from the current header
@@ -142,7 +175,7 @@ impl App {
 
     /// Open the chapter-marker prompt modal, anchored at the current playhead.
     pub fn open_marker_input(&mut self) {
-        self.marker_input_buf.clear();
+        self.marker_input_buf = LineEditor::new();
         self.marker_input_time = self.playback.current_time;
         self.mode = Mode::MarkerInput;
     }
@@ -153,53 +186,52 @@ impl App {
     }
 
     /// Capture current edit-relevant state into the undo stack. Call before
-    /// any destructive mutation of `cast.events` or marks.
+    /// any destructive mutation of `cast.header`, `cast.events`, or marks.
     pub fn push_undo(&mut self) {
         if self.undo.len() >= UNDO_DEPTH {
             self.undo.remove(0);
         }
-        self.undo.push(UndoFrame {
-            events: self.cast.events.clone(),
-            mark_in: self.mark_in,
-            mark_out: self.mark_out,
-        });
+        self.undo.push(self.snapshot_frame());
         self.redo.clear();
     }
 
     pub fn undo(&mut self) -> bool {
         let Some(frame) = self.undo.pop() else {
-            self.status = "nothing to undo".into();
+            self.warn("nothing to undo");
             return false;
         };
-        self.redo.push(UndoFrame {
-            events: self.cast.events.clone(),
-            mark_in: self.mark_in,
-            mark_out: self.mark_out,
-        });
-        self.cast.events = frame.events;
-        self.mark_in = frame.mark_in;
-        self.mark_out = frame.mark_out;
-        self.reindex();
-        self.status = "undo".into();
+        self.redo.push(self.snapshot_frame());
+        self.restore_frame(frame);
+        self.info("undo");
         true
     }
 
     pub fn redo(&mut self) -> bool {
         let Some(frame) = self.redo.pop() else {
-            self.status = "nothing to redo".into();
+            self.warn("nothing to redo");
             return false;
         };
-        self.undo.push(UndoFrame {
+        self.undo.push(self.snapshot_frame());
+        self.restore_frame(frame);
+        self.info("redo");
+        true
+    }
+
+    fn snapshot_frame(&self) -> UndoFrame {
+        UndoFrame {
+            header: self.cast.header.clone(),
             events: self.cast.events.clone(),
             mark_in: self.mark_in,
             mark_out: self.mark_out,
-        });
+        }
+    }
+
+    fn restore_frame(&mut self, frame: UndoFrame) {
+        self.cast.header = frame.header;
         self.cast.events = frame.events;
         self.mark_in = frame.mark_in;
         self.mark_out = frame.mark_out;
         self.reindex();
-        self.status = "redo".into();
-        true
     }
 
     pub fn duration(&self) -> f64 {
@@ -236,18 +268,20 @@ impl App {
 
     pub fn set_mark_in(&mut self) {
         self.mark_in = Some(self.playback.current_time);
-        self.status = format!("mark in @ {:.2}s", self.playback.current_time);
+        let msg = format!("mark in @ {:.2}s", self.playback.current_time);
+        self.info(msg);
     }
 
     pub fn set_mark_out(&mut self) {
         self.mark_out = Some(self.playback.current_time);
-        self.status = format!("mark out @ {:.2}s", self.playback.current_time);
+        let msg = format!("mark out @ {:.2}s", self.playback.current_time);
+        self.info(msg);
     }
 
     pub fn clear_marks(&mut self) {
         self.mark_in = None;
         self.mark_out = None;
-        self.status = "marks cleared".into();
+        self.info("marks cleared");
     }
 
     /// Resolved selection [in, out) using marks if present; otherwise full duration.
